@@ -221,6 +221,7 @@ def _overwrite_values(
     # unique_together is set for product + value on AssignedProductAttributeValue
     values_order_map = defaultdict(list)
     assigned_attr_values_instances = []
+    new_value_ids = set(new_value_ids)
 
     for attr_id, values in attr_val_map.items():
         assignment = assignment_attr_map.get(attr_id)
@@ -245,6 +246,17 @@ def _overwrite_values(
     return values_order_map
 
 
+def _get_values_positions(values_order_map) -> dict[int, dict[int, int]]:
+    """Map every value id to its first position, like `list.index` but O(1)."""
+    positions: dict[int, dict[int, int]] = {}
+    for key, value_ids in values_order_map.items():
+        key_positions: dict[int, int] = {}
+        for position, value_id in enumerate(value_ids):
+            key_positions.setdefault(value_id, position)
+        positions[key] = key_positions
+    return positions
+
+
 def _order_assigned_attr_values(
     values_order_map, attr_val_map, assignment_model, instance_field_name, instance
 ) -> None:
@@ -264,9 +276,10 @@ def _order_assigned_attr_values(
             **instance_field_kwarg,
         ).iterator(chunk_size=1000)
     )
+    positions = _get_values_positions(values_order_map)
     for value in assigned_values:
         attribute_id = value_id_to_attribute_id[value.value_id]
-        value.sort_order = values_order_map[attribute_id].index(value.value_id)
+        value.sort_order = positions[attribute_id][value.value_id]
 
     assignment_model.objects.bulk_update(assigned_values, ["sort_order"])
 
@@ -282,13 +295,17 @@ def _order_variant_assigned_attr_values(
         assignment_id__in=(a.pk for a in assignments),
         value_id__in=(v.pk for values in attr_val_map.values() for v in values),
     )
+    positions = _get_values_positions(values_order_map)
+    # use the assignments we already have instead of lazy-loading
+    # `value.assignment` for every value
+    assignment_variant_ids = {a.pk: a.variant_id for a in assignments}
     for value in assigned_attrs_values:
-        value.sort_order = values_order_map[value.assignment_id].index(value.value_id)
+        value.sort_order = positions[value.assignment_id][value.value_id]
 
         # While migrating to a new structure we need to make sure we also
         # copy the assigned variant to AssignedVariantAttributeValue
         # where it will live after issue #12881 will be implemented
-        value.variant_id = value.assignment.variant_id
+        value.variant_id = assignment_variant_ids[value.assignment_id]
 
     # Remove "variant" once the above double save is removed
     AssignedVariantAttributeValue.objects.bulk_update(

@@ -1,4 +1,6 @@
 import pytest
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 
 from ...attribute.models import AssignedPageAttributeValue
 from ...product.models import ProductType
@@ -285,3 +287,37 @@ def test_associate_attribute_to_variant_copies_data_over_to_new_field(
         (values[0].pk, variant.id),
         (values[1].pk, variant.id),
     ]
+
+
+def test_associate_attribute_to_variant_query_count_does_not_depend_on_values(
+    variant,
+):
+    # given
+    attribute = variant.product.product_type.variant_attributes.first()
+    values = AttributeValue.objects.bulk_create(
+        [
+            AttributeValue(attribute=attribute, name=f"Value {i}", slug=f"value-{i}")
+            for i in range(10)
+        ]
+    )
+    associate_attribute_values_to_instance(variant, {attribute.id: values[:2]})
+    associate_attribute_values_to_instance(variant, {attribute.id: values})
+
+    # when
+    with CaptureQueriesContext(connection) as two_values:
+        associate_attribute_values_to_instance(
+            variant, {attribute.id: list(reversed(values[:2]))}
+        )
+    associate_attribute_values_to_instance(variant, {attribute.id: values})
+    with CaptureQueriesContext(connection) as ten_values:
+        associate_attribute_values_to_instance(
+            variant, {attribute.id: list(reversed(values))}
+        )
+
+    # then
+    assert len(ten_values.captured_queries) == len(two_values.captured_queries)
+    assert list(
+        variant.attributevalues.order_by("sort_order").values_list(
+            "value_id", "variant_id"
+        )
+    ) == [(value.pk, variant.id) for value in reversed(values)]
