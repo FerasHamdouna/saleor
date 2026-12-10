@@ -1,6 +1,6 @@
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin
 
 import graphene
@@ -23,6 +23,7 @@ from ...product.models import (
     ProductVariant,
     ProductVariantChannelListing,
 )
+from ...warehouse.models import Stock
 from . import ProductExportFields
 
 if TYPE_CHECKING:
@@ -251,34 +252,43 @@ def prepare_variants_relations_data(
 
     It return dict where key is a product pk, value is a dict with relation fields data.
     """
-    warehouse_fields = ProductExportFields.WAREHOUSE_FIELDS
-
     result_data: dict[int, dict] = defaultdict(dict)
-    fields.add("variants__pk")
+    variants = ProductVariant.objects.filter(
+        Exists(queryset.filter(id=OuterRef("product_id")))
+    )
+
+    # Variant media and warehouse stocks are fetched with separate queries.
+    # Joining both relations in a single query returns (media x stocks) rows
+    # for every variant, and stocks from every warehouse, not only the
+    # exported ones.
+    if fields:
+        fields.add("variants__pk")
+        relations_data = queryset.values(*fields)
+        for data in relations_data.iterator(chunk_size=1000):
+            pk = data.get("variants__pk")
+            image = data.pop("variants__media__image", None)
+            result_data = add_image_uris_to_data(
+                pk, image, "variants__media__image", result_data
+            )
 
     if warehouse_ids:
-        fields.update(warehouse_fields.values())
-
-    relations_data = queryset.values(*fields)
-
-    for data in relations_data.iterator(chunk_size=1000):
-        pk = data.get("variants__pk")
-        image = data.pop("variants__media__image", None)
-
-        result_data = add_image_uris_to_data(
-            pk, image, "variants__media__image", result_data
-        )
-        result_data, data = handle_warehouse_data(
-            pk, data, warehouse_ids, result_data, warehouse_fields
-        )
+        stocks = Stock.objects.filter(
+            Exists(variants.filter(id=OuterRef("product_variant_id"))),
+            warehouse_id__in=warehouse_ids,
+        ).values("product_variant_id", "warehouse__slug", "quantity")
+        for stock in stocks.iterator(chunk_size=1000):
+            warehouse_data: dict[str, Any] = {
+                "slug": stock["warehouse__slug"],
+                "qty": stock["quantity"],
+            }
+            result_data = add_warehouse_info_to_data(
+                stock["product_variant_id"], warehouse_data, result_data
+            )
 
     if channel_ids:
         channel_fields = ProductExportFields.VARIANT_CHANNEL_LISTING_FIELDS
         fields_for_channel = {"variant_id"}
         fields_for_channel.update(channel_fields.values())
-        variants = ProductVariant.objects.filter(
-            Exists(queryset.filter(id=OuterRef("product_id")))
-        )
         listings = ProductVariantChannelListing.objects.filter(
             Exists(variants.filter(id=OuterRef("variant_id"))),
             channel_id__in=channel_ids,
@@ -297,9 +307,6 @@ def prepare_variants_relations_data(
         fields_for_variant_attributes = {"variant_id"}
         fields_for_variant_attributes.update(
             ProductExportFields.VARIANT_ATTRIBUTE_FIELDS.values()
-        )
-        variants = ProductVariant.objects.filter(
-            Exists(queryset.filter(id=OuterRef("product_id")))
         )
         assigned_variant_attrs = AssignedVariantAttribute.objects.filter(
             Exists(variants.filter(id=OuterRef("variant_id"))),

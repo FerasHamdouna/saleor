@@ -1,6 +1,8 @@
 import datetime
 from unittest.mock import patch
 
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from .....attribute.models import Attribute, AttributeValue
@@ -8,7 +10,7 @@ from .....attribute.tests.model_helpers import get_product_attributes
 from .....attribute.utils import associate_attribute_values_to_instance
 from .....product.models import Product, ProductMedia, ProductVariant, VariantMedia
 from .....tests.utils import dummy_editorjs
-from .....warehouse.models import Warehouse
+from .....warehouse.models import Stock, Warehouse
 from ....utils import ProductExportFields
 from ....utils.products_data import (
     AttributeData,
@@ -771,6 +773,59 @@ def test_prepare_variants_relations_data_warehouse_ids(
     )
 
     assert result == expected_result
+
+
+def test_prepare_variants_relations_data_media_and_selected_warehouse(
+    product_with_single_variant, warehouses, image, media_root
+):
+    # given
+    qs = Product.objects.all()
+    variant = product_with_single_variant.variants.first()
+    for sort_order in range(2):
+        media = ProductMedia.objects.create(
+            product=product_with_single_variant, image=image, sort_order=sort_order
+        )
+        VariantMedia.objects.create(variant=variant, media=media)
+    exported_warehouse, other_warehouse = warehouses
+    Stock.objects.bulk_create(
+        [
+            Stock(warehouse=exported_warehouse, product_variant=variant, quantity=3),
+            Stock(warehouse=other_warehouse, product_variant=variant, quantity=7),
+        ]
+    )
+
+    fields = {"variants__media__image"}
+    attribute_ids = []
+    warehouse_ids = [str(exported_warehouse.pk)]
+    channel_ids = []
+
+    # when
+    with CaptureQueriesContext(connection) as ctx:
+        result = prepare_variants_relations_data(
+            qs, fields, attribute_ids, warehouse_ids, channel_ids
+        )
+
+    # then
+    images = ", ".join(
+        sorted(
+            {
+                "https://example.com/media/" + media.image.name
+                for media in variant.media.all()
+            }
+        )
+    )
+    assert result == {
+        variant.pk: {
+            "variants__media__image": images,
+            f"{exported_warehouse.slug} (warehouse quantity)": 3,
+        }
+    }
+    # media and stocks must not be joined in one query, as that returns
+    # (media x stocks) rows for every variant
+    assert not any(
+        "product_variantmedia" in query["sql"] and "warehouse_stock" in query["sql"]
+        for query in ctx.captured_queries
+    )
 
 
 def test_prepare_variants_relations_data_channel_ids(
