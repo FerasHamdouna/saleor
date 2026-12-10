@@ -1,4 +1,4 @@
-from saleor.attribute import AttributeType
+from saleor.attribute import AttributeEntityType, AttributeInputType, AttributeType
 from saleor.attribute.models import Attribute, AttributeValue
 
 
@@ -176,3 +176,57 @@ def test_bulk_update_or_create_locks_rows_before_update(assert_locks_rows_before
     value.refresh_from_db(fields=("name",))
     assert value.name == new_name
     assert results == [value]
+
+
+def test_bulk_get_or_create_matches_existing_values_with_one_query(
+    product_list, django_assert_num_queries
+):
+    # given
+    attribute = Attribute.objects.create(
+        slug="related-products",
+        name="Related products",
+        type=AttributeType.PRODUCT_TYPE,
+        input_type=AttributeInputType.REFERENCE,
+        entity_type=AttributeEntityType.PRODUCT,
+    )
+    existing_values = AttributeValue.objects.bulk_create(
+        [
+            AttributeValue(
+                attribute=attribute,
+                name=product.name,
+                slug=f"value-{product.pk}",
+                reference_product=product,
+            )
+            for product in product_list
+        ]
+    )
+    # input order differs from database order; one value does not exist yet
+    objects_data = [
+        {
+            "attribute": attribute,
+            "slug": f"value-{product.pk}",
+            "defaults": {"name": product.name},
+            "reference_product": product,
+        }
+        for product in reversed(product_list)
+    ]
+    objects_data.append(
+        {
+            "attribute": attribute,
+            "slug": "new-value",
+            "defaults": {"name": "New value"},
+            "reference_product": product_list[0],
+        }
+    )
+
+    # when
+    with django_assert_num_queries(2):  # select existing values, create new one
+        results = AttributeValue.objects.bulk_get_or_create(objects_data)
+
+    # then
+    assert results[:-1] == list(reversed(existing_values))
+    assert results[-1].slug == "new-value"
+    assert (
+        AttributeValue.objects.filter(attribute=attribute).count()
+        == len(product_list) + 1
+    )

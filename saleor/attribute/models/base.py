@@ -1,4 +1,5 @@
-from typing import TYPE_CHECKING, TypeVar, Union
+from collections import defaultdict
+from typing import TYPE_CHECKING, TypeVar, Union, cast
 
 from django.contrib.postgres.indexes import BTreeIndex, GinIndex
 from django.db import models, transaction
@@ -259,13 +260,55 @@ class AttributeValueManager(models.Manager):
 
         return self.filter(query_params)
 
-    def _is_correct_record(self, record, obj):
-        is_correct_record = (
-            getattr(record, field_name) == field_value
-            for field_name, field_value in obj.items()
-            if field_name != "defaults"
-        )
-        return all(is_correct_record)
+    def _lookup_key(self, obj):
+        """Return a hashable key of the lookup fields of the given object data.
+
+        Relations are compared by their id (`attname`), so matching database
+        records does not lazy-load the related objects.
+        """
+        key = []
+        for field_name, field_value in obj.items():
+            if field_name == "defaults":
+                continue
+            attname = cast(models.Field, self.model._meta.get_field(field_name)).attname
+            if isinstance(field_value, models.Model):
+                field_value = field_value.pk
+            key.append((attname, field_value))
+        return tuple(sorted(key))
+
+    def _match_existing_records(self, query, objects_data):
+        """Match database records to object data in linear time.
+
+        Return the matched `(index, record, obj)` items and the `(index, obj)`
+        items without a matching record, in their original order.
+        """
+        pending: dict[tuple, list[tuple[int, dict]]] = defaultdict(list)
+        for index, obj in enumerate(objects_data):
+            pending[self._lookup_key(obj)].append((index, obj))
+        lookup_attnames = {tuple(attname for attname, _ in key) for key in pending}
+
+        matched = []
+        matched_indexes = set()
+        for record in query.iterator(chunk_size=1000):
+            candidates = []
+            for attnames in lookup_attnames:
+                key = tuple((attname, getattr(record, attname)) for attname in attnames)
+                if pending.get(key):
+                    candidates.append(key)
+            if not candidates:
+                continue
+            # pick the first object in input order, like a sequential scan would
+            key = min(candidates, key=lambda k: pending[k][0][0])
+            index, obj = pending[key].pop(0)
+            matched.append((index, record, obj))
+            matched_indexes.add(index)
+
+        not_matched = [
+            (index, obj)
+            for index, obj in enumerate(objects_data)
+            if index not in matched_indexes
+        ]
+        return matched, not_matched
 
     def bulk_get_or_create(self, objects_data):
         # this method mimics django's queryset.get_or_create method on bulk objects
@@ -275,21 +318,12 @@ class AttributeValueManager(models.Manager):
         results = []
         objects_not_in_db: list[AttributeValue] = []
 
-        # prepare a list that will save order index of attribute values
-        objects_enumerated = list(enumerate(objects_data))
         query = self._prepare_query_for_bulk_operation(objects_data)
 
-        # iterate over all records in db and check if they match any of objects data
-        for record in query.iterator(chunk_size=1000):
-            # iterate over all objects data and check if they match any of records in db
-            for index, obj in objects_enumerated:
-                if self._is_correct_record(record, obj):
-                    # upon finding existing record add it to results
-                    results.append((index, record))
-                    # remove it from objects list, so it won't be added to new records
-                    objects_enumerated.remove((index, obj))
-
-                    break
+        # match records in db with objects data; unmatched ones will be created
+        matched, objects_enumerated = self._match_existing_records(query, objects_data)
+        for index, record, _obj in matched:
+            results.append((index, record))
 
         # add what is left to the list of new records
         self._add_new_records(objects_enumerated, objects_not_in_db, results)
@@ -315,29 +349,21 @@ class AttributeValueManager(models.Manager):
         objects_not_in_db: list[AttributeValue] = []
         objects_to_be_updated = []
         update_fields = set()
-        objects_enumerated = list(enumerate(objects_data))
         query = self._prepare_query_for_bulk_operation(objects_data)
 
-        # iterate over all records in db and check if they match any of objects data
-        for record in query.iterator(chunk_size=1000):
-            # iterate over all objects data and check if they match any of records in db
-            for index, obj in objects_enumerated:
-                if self._is_correct_record(record, obj):
-                    # upon finding a matching record, update it with defaults
-                    for key, value in obj["defaults"].items():
-                        setattr(record, key, value)
-                        update_fields.add(key)
+        # match records in db with objects data; unmatched ones will be created
+        matched, objects_enumerated = self._match_existing_records(query, objects_data)
+        for index, record, obj in matched:
+            # upon finding a matching record, update it with defaults
+            for key, value in obj["defaults"].items():
+                setattr(record, key, value)
+                update_fields.add(key)
 
-                    # add it to results and objects to be updated
-                    results.append((index, record))
+            # add it to results and objects to be updated
+            results.append((index, record))
 
-                    # add it to objects to be updated, so it can be bulk updated later
-                    objects_to_be_updated.append(record)
-
-                    # remove it from objects data, so it won't be added to new records
-                    objects_enumerated.remove((index, obj))
-
-                    break
+            # add it to objects to be updated, so it can be bulk updated later
+            objects_to_be_updated.append(record)
 
         # add what is left to the list of new records
         self._add_new_records(objects_enumerated, objects_not_in_db, results)
