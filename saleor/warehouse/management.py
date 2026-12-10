@@ -200,6 +200,12 @@ def allocate_stocks(
     if allocations:
         Allocation.objects.bulk_create(allocations)
 
+        # Fetch all stocks at once; accessing `alloc.stock` would otherwise
+        # lazy-load every stock with a separate query.
+        stocks_by_id = Stock.objects.in_bulk({alloc.stock_id for alloc in allocations})
+        for alloc in allocations:
+            alloc.stock = stocks_by_id[alloc.stock_id]
+
         stocks_to_update_map = {alloc.stock_id: alloc.stock for alloc in allocations}
         quantity_from_allocations: dict[int, int] = defaultdict(int)
 
@@ -216,13 +222,16 @@ def allocate_stocks(
             site_settings.use_legacy_shipping_zone_stock_availability
         )
         out_of_stock_stocks: list[Stock] = []
-        for allocation in allocations:
-            allocated_stock = (
-                Allocation.objects.filter(stock_id=allocation.stock_id).aggregate(
-                    Sum("quantity_allocated")
-                )["quantity_allocated__sum"]
-                or 0
+        allocated_by_stock: dict[int, int] = dict(
+            Allocation.objects.filter(
+                stock_id__in={allocation.stock_id for allocation in allocations}
             )
+            .values("stock_id")
+            .annotate(total_allocated=Sum("quantity_allocated"))
+            .values_list("stock_id", "total_allocated")
+        )
+        for allocation in allocations:
+            allocated_stock = allocated_by_stock.get(allocation.stock_id) or 0
             if not max(allocation.stock.quantity - allocated_stock, 0):
                 transaction.on_commit(
                     lambda: trigger_product_variant_out_of_stock(
